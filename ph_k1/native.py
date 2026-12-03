@@ -40,7 +40,9 @@ from .ball import build_boxes
 from .self_contact import build_geometry
 
 NATIVE_DIR = Path(__file__).resolve().parents[1] / "ph_k1_cuda"
-_LEDGER_FIELDS = [f.name for f in dataclasses.fields(Ledger)]  # supplied, mech_input, copper, gearbox, stops, contact
+# supplied, mech_input, copper, gearbox, stops, contact: the per-robot fields the C++ step books (the optional
+# per-joint fields of the Python plant, which have a default of None, are not in its buffer)
+_LEDGER_FIELDS = [f.name for f in dataclasses.fields(Ledger) if f.default is dataclasses.MISSING]
 
 
 def load_native():

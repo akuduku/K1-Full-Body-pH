@@ -78,11 +78,19 @@ class Ledger:
     gearbox: torch.Tensor  # d theta_dot^2
     stops: torch.Tensor  # end-stop dampers
     contact: torch.Tensor  # contact dampers + slip
+    # per joint (B,22), the same integrals for each hinge on its own; booked only when present (zeros(joints=True)),
+    # None otherwise (the C++ plant's ledger has none).  The per-robot sums above are booked exactly as without them.
+    supplied_j: torch.Tensor | None = None  # integral of v_j.i_j
+    copper_j: torch.Tensor | None = None  # i_j^2 R_j
+    gearbox_j: torch.Tensor | None = None  # d_j theta_dot_j^2
 
     @staticmethod
-    def zeros(B, dtype, device):
+    def zeros(B, dtype, device, joints: bool = False):
         z = lambda: torch.zeros(B, dtype=dtype, device=device)  # noqa: E731
-        return Ledger(z(), z(), z(), z(), z(), z())
+        if not joints:
+            return Ledger(z(), z(), z(), z(), z(), z())
+        zj = lambda: torch.zeros(B, NJ, dtype=dtype, device=device)  # noqa: E731
+        return Ledger(z(), z(), z(), z(), z(), z(), zj(), zj(), zj())
 
     @property
     def dissipated(self):
@@ -180,7 +188,8 @@ class K1PHPlant:
         self.lam[rows] = 0.0
         led = self.ledger  # fields are tensors (views of one buffer in K1PHPlantNative): zero their rows in place
         for f in dataclasses.fields(Ledger):
-            getattr(led, f.name)[rows] = 0.0
+            if getattr(led, f.name) is not None:     # the per-joint fields only when booked
+                getattr(led, f.name)[rows] = 0.0
         self.ball[rows] = bl.rest_state(self.ball_params, n, dt, dev)
 
     def set_ball(self, xy, velocity=None, env_ids: torch.Tensor | None = None) -> None:
@@ -499,6 +508,10 @@ class K1PHPlant:
         led.supplied += h * (v * i1).sum(-1)
         led.copper += h * (mot.R * i1 * i1).sum(-1)
         led.gearbox += h * (e.damping * thd1 * thd1).sum(-1)
+        if led.supplied_j is not None:      # the same integrals per joint (A1: one motor's own energy)
+            led.supplied_j += h * (v * i1)
+            led.copper_j += h * (mot.R * i1 * i1)
+            led.gearbox_j += h * (e.damping * thd1 * thd1)
         if lim.enabled:
             led.stops += h * (stop_on * (lim.c + h * lim.k) * thd1 * thd1).sum(-1)
         led.contact += diss_contact
