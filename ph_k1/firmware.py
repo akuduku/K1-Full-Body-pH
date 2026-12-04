@@ -72,15 +72,19 @@ GAIN_PRESETS = {
     # k1_config.h Prepare::stiffness / damping (Booster's prepare pose)
     "prepare": ((40.0, 40.0) + (40.0, 50.0, 20.0, 20.0) * 2 + (350.0, 350.0, 180.0, 350.0, 250.0, 250.0) * 2,
                 (1.5, 1.5) + (0.5, 1.5, 0.2, 0.2) * 2 + (7.5, 7.5, 3.0, 5.5, 5.0, 5.0) * 2),
-    # the sprint / standup agents' gains = k1_skill_cfg.py (sprint.cpp kKd rounds the ankles to 5.6 / 3.0)
+    # the sprint / standup agents' training gains = the active servo profile (datasheet3: ankle kd 3.072 / 1.115;
+    # k1_skill_cfg: 5.625 / 3.007; sprint.cpp of K1_Deploy cc16204 sends 5.6 / 3.0)
     "standup": (servo.KP, servo.KD),
 }
 
 
-# Agent::effort() of the agents that override the safety clamp: sprint.cpp kEffort (SprintAgent and StandupAgent)
-# = k1_skill_cfg's effort.  Agents without an entry use EFFORT_LIMIT.
+# Agent::effort() of the agents that override the safety clamp: sprint.cpp kEffort (SprintAgent and StandupAgent),
+# K1_Deploy cc16204 = k1_skill_cfg's effort table.  It is also the sprint's action decode (0.25 kEffort / kKp), so it
+# stays when the training profile changes (datasheet3 keeps the same action scales).  Agents without an entry use
+# EFFORT_LIMIT.
+SPRINT_EFFORT = (6.0, 6.0) + (14.0,) * 8 + (68.0, 76.0, 38.3, 112.0, 38.3, 38.3) * 2
 AGENT_EFFORT = {
-    "standup": servo.EFFORT,
+    "standup": SPRINT_EFFORT,
 }
 
 
@@ -95,7 +99,7 @@ class FirmwareConfig:
     target_clamp: bool = True        # step 3   (always on in the firmware)
     overspeed_guard: bool = True     # step 4   (always on in the firmware)
     policy_dt: float = 0.02          # k1_config.h kDt
-    delay_ms: tuple[float, float] = servo.DELAY_MS  # transport delay, drawn per robot at reset (k1_skill_cfg 10-70 ms)
+    delay_ms: tuple[float, float] = servo.DELAY_MS  # transport delay, drawn per robot at reset (profile: 5-40 or 10-70 ms)
     delay_hold_prob: float | None = None  # None: one lag per episode; p: keep it with prob p every policy step
     max_delay_ms: float = 100.0      # length of the delay line
     # kp/kd through the delay line with the target (they share the LowCmd); matters when a policy changes the

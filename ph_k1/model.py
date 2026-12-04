@@ -137,7 +137,7 @@ class K1Model:
     mass: torch.Tensor  # (nb,)
     ipos: torch.Tensor  # (nb,3) COM in body frame
     I_body: torch.Tensor  # (nb,3,3) rotational inertia about COM, body frame
-    armature: torch.Tensor  # (22,) servo.ARMATURE (reflected motor inertia, k1_skill_cfg)
+    armature: torch.Tensor  # (22,) servo.ARMATURE (reflected motor inertia, the active servo profile)
     jnt_low: torch.Tensor  # (22,) the firmware's command clamp (k1_config.h joint_pos_lower/upper)
     jnt_high: torch.Tensor  # (22,)
     mjcf_low: torch.Tensor  # (22,) the range written in the MJCF
@@ -145,7 +145,7 @@ class K1Model:
     stop_low: torch.Tensor  # (22,) mechanical end stops (end-stop springs), wider: see MEASURED_RANGE
     stop_high: torch.Tensor  # (22,)
     forcerange: torch.Tensor  # (22,) |tau| ceiling of this MJCF's <motor> as authored
-    effort: torch.Tensor  # (22,) servo.EFFORT: the torque ceiling of k1_skill_cfg (the plant's)
+    effort: torch.Tensor  # (22,) servo.EFFORT: the peak torque of the active servo profile (the plant's)
     support: torch.Tensor  # (nb,28) 1 if dof d moves body b
     subtree: torch.Tensor  # (22,nb) 1 if body b is at/after hinge k
     contact_body: torch.Tensor  # (nc,) body index of every contact point (soles + body box corners)
@@ -179,7 +179,7 @@ def _check_table_order(joint_names: list[str]) -> None:
 
 
 def apply_servo_table(m: mujoco.MjModel) -> mujoco.MjModel:
-    """Overwrite the MJCF's servo numbers with k1_skill_cfg's (servo.py): armature and force range."""
+    """Overwrite the MJCF's servo numbers with the active servo profile's (servo.py): armature and force range."""
     _check_table_order([mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_JOINT, j) for j in range(1, m.njnt)])
     m.dof_armature[NB:] = servo.ARMATURE  # (the ankles' damping 0.2 is the plant's motor damping, motors.py)
     for a in range(m.nu):

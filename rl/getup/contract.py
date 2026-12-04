@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import torch
 
+from ph_k1 import servo
 from rl.stand.contract import JOINT_NAMES, check_joint_order  # noqa: F401  (the same MJCF / firmware order)
 
 # src/agents/sprint.cpp
@@ -31,7 +32,7 @@ HOME = (0.0, 0.0,
         -0.4, 0.0, 0.0, 0.8, -0.4, 0.0,
         -0.4, 0.0, 0.0, 0.8, -0.4, 0.0)
 KP_REF = (4.0, 4.0) + (10.0,) * 8 + (80.0, 80.0, 80.0, 80.0, 50.0, 50.0) * 2
-KD_REF = (0.25, 0.25) + (1.0,) * 8 + (4.0, 4.0, 4.0, 4.0, 5.625, 3.007) * 2  # k1_skill_cfg (robot: 5.6 / 3.0)
+KD_REF = tuple(servo.KD)  # the active servo profile (datasheet3 ankles 3.072 / 1.115; sprint.cpp sends 5.6 / 3.0)
 EFFORT_DECODE = (6.0, 6.0) + (14.0,) * 8 + (68.0, 76.0, 38.3, 112.0, 38.3, 38.3) * 2
 ACTION_SCALE = tuple(0.25 * e / k for e, k in zip(EFFORT_DECODE, KP_REF))
 GAINS = "standup"      # ph_k1.firmware.GAIN_PRESETS key = (KP_REF, KD_REF)

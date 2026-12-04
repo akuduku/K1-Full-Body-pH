@@ -260,6 +260,9 @@ def check_arm():
     idx = [MODEL.joint_index(n) for n in names]
     pl.reset(pose=dict(zip(names, start)))
     pl.motors.damping[:] = arm_ph.JOINT_DAMPING
+    # the arm plant's R14 motor (k1_skill_cfg's curve): the comparison checks the equations, so both get the same motor
+    # constants whatever servo profile is active (datasheet3's R14 knee point is 10.47 rad/s, the arm plant's 5.24)
+    pl.motors.k[idx], pl.motors.R[idx], pl.motors.L[idx] = arm_ph.MOTOR_K, arm_ph.RESISTANCE, arm_ph.INDUCTANCE
     worst_q = worst_c = 0.0
     for s in range(int(1.0 / h)):
         t = s * h

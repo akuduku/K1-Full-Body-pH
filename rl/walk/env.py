@@ -8,8 +8,10 @@ differentiable Python plant: Model Based RL mbrl/grad/walk_env.py.
 An episode starts standing in the sprint's home pose with a random heading, soles on the floor, and lasts 20 s or
 until the robot falls (the firmware's tilt abort, a body other than a foot on the ground, the trunk below 0.25 m).
 
-Randomised as in k1_skill_cfg.py: start pose, PD gains, encoder bias, transport delay, sensor noise, pushes.  Not
-randomised (the pH plant's own parameters are used): masses, centres of mass, ground stiffness, foot friction.
+Randomised as in the team's training: start pose, PD gains, encoder bias, transport delay (the servo profile's range,
+datasheet3 5-40 ms), sensor noise, pushes, and ground friction per robot (datasheet3: U[0.3, 2.0], through the
+plant's robot_params).  Not randomised (the pH plant's own parameters are used): masses, centres of mass, ground
+stiffness.  Not modelled: backlash (datasheet3: 10' hips, 15' knees).
 
 Step order (mjlab's, as RL_Core): action -> physics -> fall check -> rewards -> resets -> commands -> observation.
 A push is drawn before the physics of the step it acts in.
@@ -29,9 +31,11 @@ from dataclasses import asdict, dataclass, field
 import torch
 from tensordict import TensorDict
 
+from ph_k1 import servo
 from ph_k1.firmware import FirmwareConfig
 from ph_k1.model import NJ, load_k1
 from ph_k1.native import K1PHPlantNative
+from ph_k1.robot_params import RP_MU, neutral_rows
 from rl.kick.contract import yaw_of
 
 from . import contract as C
@@ -60,8 +64,10 @@ class WalkConfig:
     kp_scale: tuple = (0.6, 1.3)         # per robot and joint, per episode
     kd_scale: tuple = (0.6, 1.3)
     encoder_bias: float = 0.015          # rad, per robot and joint, per episode
-    delay_ms: tuple = (10.0, 70.0)
-    delay_hold_prob: float = 0.3
+    delay_ms: tuple = servo.DELAY_MS     # the servo profile's (datasheet3 5-40 ms, k1_skill_cfg 10-70 ms)
+    delay_hold_prob: float = servo.DELAY_HOLD_PROB
+    friction: tuple | None = (0.3, 2.0)  # ground friction per robot and episode, uniform (datasheet3); None = the
+                                         # plant's own 0.7
     slew: bool = C.SLEW
     push_interval_s: tuple = (1.5, 4.0)
     push_dv: float = 0.5                 # horizontal trunk velocity change per axis, uniform in +-push_dv [m/s]; 0 = none
@@ -84,11 +90,12 @@ class NonFiniteState(RuntimeError):
 
 
 def quiet(cfg: WalkConfig, **changes) -> WalkConfig:
-    """No pushes, no sensor noise, nominal gains, no encoder bias, 20 ms delay, the home pose facing +x."""
+    """No pushes, no sensor noise, nominal gains, no encoder bias, 20 ms delay, the plant's own friction, the home
+    pose facing +x."""
     from dataclasses import replace
 
     return replace(cfg, obs_noise={}, push_dv=0.0, kp_scale=(1.0, 1.0), kd_scale=(1.0, 1.0), encoder_bias=0.0,
-                   delay_ms=(20.0, 20.0), joint_noise=0.0, random_yaw=False, **changes)
+                   delay_ms=(20.0, 20.0), joint_noise=0.0, random_yaw=False, friction=None, **changes)
 
 
 class WalkEnv(VecEnv):
@@ -108,6 +115,8 @@ class WalkEnv(VecEnv):
         fw = FirmwareConfig(gains=C.GAINS, slew=cfg.slew, delay_ms=tuple(cfg.delay_ms), policy_dt=cfg.policy_dt,
                             delay_hold_prob=cfg.delay_hold_prob)
         self.plant = K1PHPlantNative(model=model, batch=B, timestep=cfg.plant_dt, firmware=fw)
+        if cfg.friction is not None:   # per-robot rows: only the friction factor differs from the shared constants
+            self.plant.robot_params = neutral_rows(B, self.dtype, self.device)
         self.task = WalkTask(model, cfg.policy_dt, cfg.params, cfg.rewards)
         self.task.command_scale = cfg.command_scale
         if cfg.top_speed is not None:
@@ -156,6 +165,8 @@ class WalkEnv(VecEnv):
         self.kp[ids] = self.base_kp[ids] * self._uniform(*c.kp_scale, n, NJ)
         self.kd[ids] = self.base_kd[ids] * self._uniform(*c.kd_scale, n, NJ)
         self.encoder_bias[ids] = self._uniform(-c.encoder_bias, c.encoder_bias, n, NJ)
+        if c.friction is not None:
+            self.plant.robot_params[ids, RP_MU] = self._uniform(*c.friction, n) / self.plant.contact.mu
         for buf in (self.actions, self.last_actions, self.before_last_actions, self.qd, self.prev_qd, self.gyro):
             buf[ids] = 0.0
         self.push_timer[ids] = self._uniform(*c.push_interval_s, n)
@@ -351,6 +362,7 @@ class WalkEnv(VecEnv):
     def config_dict(self) -> dict:
         d = asdict(self.cfg)
         d["mirror"] = "rl.walk.mirror:mirror (the team's k1_sprint map)"
+        d["motor_profile"] = {"name": servo.PROFILE, "source": servo.SOURCE}
         d["contract"] = {"agent": "walk_clock" if self.cfg.gait_clock else "sprint", "gains": C.GAINS,
                          "obs_dim": C.OBS_DIM + (2 if self.cfg.gait_clock else 0), "tilt_abort": C.TILT_ABORT}
         return d

@@ -9,6 +9,9 @@ path on the C++ plant) with the team's walk task on the pH plant's quantities (r
 k1_skill_ppo_cfg: 512-256-128 actor and critic, entropy 0.01, init std 1.0, 24 steps x 5 epochs x 4 minibatches,
 adaptive learning rate (KL 0.01), and left/right mirror augmentation (rl/walk/mirror.py, the team's map).
 
+Motor numbers: ph_k1/servo.py, profile datasheet3 by default (PH_K1_MOTOR_PROFILE=k1_skill_cfg repeats the runs up to
+4 Dec 2026); delay and ground friction ranges follow the team's training (5-40 ms, U[0.3, 2.0]).
+
 Stages (Model Based RL docs/EXPERIMENTS.md rule 2/3): --command-scale 0 trains standing in the walk contract; a
 resumed session continues the checkpoint's command scale unless --command-scale / --top-speed are given again.
 
@@ -33,6 +36,7 @@ os.environ.setdefault("PYOPENGL_PLATFORM", os.environ["MUJOCO_GL"])
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
+from ph_k1 import servo  # noqa: E402
 from rl.common import harness as H  # noqa: E402
 from rl.walk import contract as C  # noqa: E402
 from rl.walk.env import WalkConfig, WalkEnv  # noqa: E402
@@ -53,15 +57,18 @@ def main():
                     help="x the team's command ranges: 0 = stand (stage 1), 1 = full; default: 0, or the checkpoint's")
     ap.add_argument("--top-speed", type=float, default=None, help="the sprints' top speed; default: the task's / checkpoint's")
     ap.add_argument("--push-dv", type=float, default=0.5, help="push: trunk velocity change per axis, m/s (0 = none)")
-    ap.add_argument("--delay-ms", default="10,70", help="transport delay range, ms")
+    ap.add_argument("--delay-ms", default=",".join(f"{x:g}" for x in servo.DELAY_MS),
+                    help="transport delay range, ms (default: the servo profile's)")
+    ap.add_argument("--friction", default="0.3,2.0", help="ground friction range per robot ('none' = the plant's 0.7)")
     ap.add_argument("--energy-every", type=int, default=24, help="energy book every N policy steps (0 = off)")
     ap.add_argument("--eval-robots", type=int, default=64)
     ap.add_argument("--no-mirror", action="store_true", help="without the mirror augmentation")
     args = ap.parse_args()
 
     lo, hi = (float(x) for x in args.delay_ms.split(","))
+    friction = None if args.friction.lower() == "none" else tuple(float(x) for x in args.friction.split(","))
     cfg = WalkConfig(num_envs=args.num_envs, device=args.device, dtype=args.dtype, seed=args.seed,
-                     delay_ms=(lo, hi), push_dv=args.push_dv, energy_every=args.energy_every, rewards=dict(REWARDS),
+                     delay_ms=(lo, hi), friction=friction, push_dv=args.push_dv, energy_every=args.energy_every, rewards=dict(REWARDS),
                      command_scale=0.0 if args.command_scale is None else args.command_scale,
                      top_speed=args.top_speed)
     env = WalkEnv(cfg)
@@ -70,7 +77,8 @@ def main():
     log_dir = Path(args.log_root) / args.run_name
     print(f"[walk] {args.num_envs} robots on {args.device}, {env.substeps} plant steps per policy step, "
           f"command scale {env.task.command_scale:g}, top speed {env.task.top_speed:g}, "
-          f"mirror {'off' if args.no_mirror else 'on'}, logs -> {log_dir}", flush=True)
+          f"mirror {'off' if args.no_mirror else 'on'}, motor profile {servo.PROFILE}, delay {lo:g}-{hi:g} ms, "
+          f"friction {friction or 'plant 0.7'}, logs -> {log_dir}", flush=True)
     evaluate = WalkEval(cfg, robots=args.eval_robots, device=args.device)
     video = WalkVideo(cfg, log_dir / "videos", seconds=max(args.video_seconds, 10.0))
     H.train(env, args, tag="walk", hidden_dims=HIDDEN_DIMS, export=export_bin, video=video, evaluate=evaluate,

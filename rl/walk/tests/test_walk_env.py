@@ -434,3 +434,14 @@ def test_the_energy_book_adds_up():
     gen = torch.Generator().manual_seed(1)
     jerky, _ = run(lambda t: 0.3 * torch.randn(4, 22, generator=gen))
     assert max(float(g["Energy/unbooked_W"]) for g in jerky) <= 1e-2              # a loss, never a gain
+
+
+def test_ground_friction_is_drawn_per_robot():
+    """datasheet3's U[0.3, 2.0] per robot and episode, through the plant's robot_params; quiet() keeps the plant's 0.7."""
+    from ph_k1.robot_params import RP_MU
+    from rl.walk.env import WalkConfig, WalkEnv
+
+    env = WalkEnv(WalkConfig(num_envs=64, device="cpu", dtype="float32", seed=3))
+    mu = env.plant.robot_params[:, RP_MU] * env.plant.contact.mu
+    assert float(mu.min()) >= 0.3 - 1e-6 and float(mu.max()) <= 2.0 + 1e-6 and float(mu.std()) > 0.2
+    assert walk_env().plant.robot_params is None          # quiet(): the plant's own friction

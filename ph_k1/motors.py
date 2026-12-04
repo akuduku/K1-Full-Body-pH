@@ -4,7 +4,7 @@
     tau     = s k i                          (gyrator, same s both ways)
 
 Every motor is the equivalent DC motor whose full-voltage torque-speed line
-passes through the corners of k1_skill_cfg's torque-speed curve (servo.py):
+passes through the corners of the active servo profile's curve (servo.py, datasheet3 or k1_skill_cfg):
 
     effort E up to the knee speed w_k, then a straight line to 0 at w_max.
     unclipped stall  tau0 = E w_max / (w_max - w_k)
@@ -15,10 +15,10 @@ passes through the corners of k1_skill_cfg's torque-speed curve (servo.py):
 This is exactly the derivation of the arm plant (Right Hand Model/plant.py),
 so the four right-arm motors here are identical to the arm's R14 motors.
 
-The torque ceiling s = min(1, tau_max / |k i|) is k1_skill_cfg's effort
-(servo.EFFORT: knee 112, hip pitch 68, hip roll 76, hip yaw / ankles 38.3,
-arms 14, head 6 N m), not the forcerange of our MJCF (knee 40, hip pitch 30).
-Passive joint damping as k1_skill_cfg: 0.2 on the ankles, 0 elsewhere.
+The torque ceiling s = min(1, tau_max / |k i|) is the profile's peak torque
+(servo.EFFORT; datasheet3: knee 96, hip pitch 30, hip roll 57, hip yaw / ankles 30,
+arms 14, head 6 N m), not the forcerange of our MJCF.
+Passive joint damping: 0.2 on the ankles, 0 elsewhere.
 
 PLACEHOLDERS (ask Booster for real values): V_NOM, ELECTRICAL_TIME.  Volts/amperes are this model's internal units; what matches
 the robot is torque against joint speed.
@@ -53,7 +53,9 @@ def motor_type(joint_name: str) -> str:
         return "E6408"
     if "hip_roll" in n:
         return "E4315"
-    if "hip_yaw" in n or "ankle" in n:
+    if "ankle" in n:
+        return "E4310x2"  # two E4310 in a parallel linkage, modelled as serial joints (their own joint-level curve)
+    if "hip_yaw" in n:
         return "E4310"
     if "knee" in n:
         return "E6416"
