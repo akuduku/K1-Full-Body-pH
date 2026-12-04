@@ -13,6 +13,11 @@ What it adds around rsl-rl's learn loop:
     curriculum state (success rates, ramps) is saved inside every checkpoint and restored with it
 
 An env may define curriculum_state() -> dict and load_curriculum_state(dict), and config_dict() -> dict.
+
+Optional, off unless a trainer asks (rl/walk/train.py does): symmetry="module:function" adds rsl-rl's mirror
+augmentation (the team's symmetry_cfg: every sample also mirrored, no mirror loss); grad_norms=True logs, per
+iteration, the gradient norm of every actor and critic layer before rsl-rl clips it (Grad/...), the share of
+minibatches above the clip value, and the GPU's peak memory (Perf/gpu_mem_GB).
 """
 
 from __future__ import annotations
@@ -80,8 +85,9 @@ def add_arguments(ap, *, run_prefix: str, wandb_project: str, iterations: int = 
 
 
 def ppo_config(args, hidden_dims, *, num_mini_batches: int = 4, learning_epochs: int = 5, gamma: float = 0.99,
-               lam: float = 0.95, desired_kl: float = 0.01) -> dict:
-    """rsl-rl 5.5 OnPolicyRunner config; actor = the firmware's network (512-256-128 ELU + obs normalizer)."""
+               lam: float = 0.95, desired_kl: float = 0.01, symmetry: str | None = None) -> dict:
+    """rsl-rl 5.5 OnPolicyRunner config; actor = the firmware's network (512-256-128 ELU + obs normalizer).
+    symmetry: "module:function" of a mirror (rsl-rl data_augmentation_func), as the team's k1_skill_ppo_cfg."""
     logger = ({"class_name": "WandbLogWriter", "project_name": args.wandb_project} if not args.no_wandb
               else "tensorboard")
     every = args.save_every if args.save_every > 0 else 10**9  # time-based saves only: rsl-rl's own at it 0 and the end
@@ -106,6 +112,8 @@ def ppo_config(args, hidden_dims, *, num_mini_batches: int = 4, learning_epochs:
             "use_clipped_value_loss": True,
             "schedule": "adaptive",
             "desired_kl": desired_kl,
+            **({"symmetry_cfg": {"use_data_augmentation": True, "use_mirror_loss": False, "mirror_loss_coeff": 0.0,
+                                 "data_augmentation_func": symmetry}} if symmetry else {}),
         },
         "actor": {
             "class_name": "MLPModel",
@@ -201,6 +209,64 @@ class VideoMaker:
             return None
 
 
+class GradNorms:
+    """Per-layer gradient norms of the actor and critic before rsl-rl clips them.
+
+    rsl-rl's PPO calls nn.utils.clip_grad_norm_(actor.parameters()) and (critic.parameters()) once per minibatch;
+    install() wraps that function: the norms are measured first, then the original clips.  collect() returns the
+    means over the minibatches since the last call: Grad/<net>/<layer>, Grad/<net>/total and Grad/<net>/clip_share
+    (the share of minibatches whose total norm exceeded the clip value)."""
+
+    def __init__(self, alg):
+        self.nets = {"actor": alg.actor, "critic": alg.critic}
+        self.names = {}
+        for net, module in self.nets.items():
+            for name, prm in module.named_parameters():
+                self.names[id(prm)] = (net, name.rsplit(".", 1)[0])   # the layer: the name without .weight/.bias
+        self.sums: dict[str, float] = {}
+        self.counts: dict[str, int] = {}
+        self.original = None
+
+    def _add(self, key: str, value: float) -> None:
+        self.sums[key] = self.sums.get(key, 0.0) + value
+        self.counts[key] = self.counts.get(key, 0) + 1
+
+    def install(self) -> None:
+        import torch.nn.utils as U
+
+        self.original = original = U.clip_grad_norm_
+
+        def measured(parameters, max_norm, *a, **kw):
+            prms = [q for q in parameters if q.grad is not None]
+            if prms:
+                net = self.names.get(id(prms[0]), ("other", ""))[0]
+                sq = torch.stack([q.grad.detach().float().pow(2).sum() for q in prms]).cpu()
+                layers: dict[str, float] = {}
+                for q, v in zip(prms, sq.tolist()):
+                    layer = self.names.get(id(q), (net, "?"))[1]
+                    layers[layer] = layers.get(layer, 0.0) + v
+                for layer, v in layers.items():
+                    self._add(f"Grad/{net}/{layer}", math.sqrt(v))
+                total = math.sqrt(float(sq.sum()))
+                self._add(f"Grad/{net}/total", total)
+                self._add(f"Grad/{net}/clip_share", float(total > float(max_norm)))
+            return original(prms, max_norm, *a, **kw)
+
+        U.clip_grad_norm_ = measured
+
+    def remove(self) -> None:
+        if self.original is not None:
+            import torch.nn.utils as U
+
+            U.clip_grad_norm_ = self.original
+            self.original = None
+
+    def collect(self) -> dict[str, float]:
+        out = {k: self.sums[k] / self.counts[k] for k in self.sums}
+        self.sums, self.counts = {}, {}
+        return out
+
+
 def hold_locked_std(policy, mask: torch.Tensor | None, cap: float) -> None:
     """Clamp the action std of the outputs in mask ((num_actions,) bool) to at most cap, in place.
 
@@ -232,7 +298,8 @@ def action_std(policy) -> torch.Tensor | None:
 
 def train(env, args, *, tag: str, hidden_dims, export: Callable | None = None, video: VideoMaker | None = None,
           evaluate: Callable | None = None, artifact: str | None = None, artifact_meta: dict | None = None,
-          ppo: dict | None = None, before_learn: Callable | None = None, on_log: Callable | None = None) -> Path:
+          ppo: dict | None = None, before_learn: Callable | None = None, on_log: Callable | None = None,
+          symmetry: str | None = None, grad_norms: bool = False) -> Path:
     """Run PPO on env with the flags of add_arguments; returns the run folder.
 
     export(checkpoint_path, out_path) writes the firmware file; artifact: W&B artifact name for the final
@@ -247,7 +314,9 @@ def train(env, args, *, tag: str, hidden_dims, export: Callable | None = None, v
         os.environ.setdefault("WANDB_USERNAME", args.wandb_entity)  # rsl-rl's W&B writer reads the entity from here
     log_dir = Path(args.log_root) / args.run_name
     log_dir.mkdir(parents=True, exist_ok=True)
-    runner = OnPolicyRunner(env, ppo or ppo_config(args, hidden_dims), str(log_dir), device=str(env.device))
+    runner = OnPolicyRunner(env, ppo or ppo_config(args, hidden_dims, symmetry=symmetry), str(log_dir),
+                            device=str(env.device))
+    grads = GradNorms(runner.alg) if grad_norms else None
     if (REPO / ".git").exists():
         runner.add_git_repo_to_log(str(REPO))
     if args.resume_wandb:
@@ -374,6 +443,11 @@ def train(env, args, *, tag: str, hidden_dims, export: Callable | None = None, v
                 pass
         if on_log is not None and runner.logger.writer is not None:
             on_log(runner.logger.writer, it)
+        if grads is not None and runner.logger.writer is not None:
+            for k, v in grads.collect().items():
+                runner.logger.writer.add_scalar(k, v, it)
+            if torch.cuda.is_available() and env.device.type == "cuda":
+                runner.logger.writer.add_scalar("Perf/gpu_mem_GB", torch.cuda.max_memory_allocated(env.device) / 1e9, it)
         log(*a, **kw)
         if (args.save_every_min > 0 and not stopping and runner.logger.writer is not None
                 and (time.time() - state["last_save"]) / 60 >= args.save_every_min):
@@ -404,6 +478,8 @@ def train(env, args, *, tag: str, hidden_dims, export: Callable | None = None, v
         print(f"[{tag}] SIGINT: stopping cleanly after this iteration (again to abort)", flush=True)
 
     old_handler = signal.signal(signal.SIGINT, on_sigint)
+    if grads is not None:
+        grads.install()
     try:
         runner.learn(num_learning_iterations=args.iterations, init_at_random_ep_len=True)
         print(f"[{tag}] {args.iterations} iterations in {(time.time() - t0) / 60:.1f} min", flush=True)
@@ -412,6 +488,8 @@ def train(env, args, *, tag: str, hidden_dims, export: Callable | None = None, v
               f"({(time.time() - t0) / 60:.1f} min); continue with --resume-wandb {args.run_name}", flush=True)
     finally:
         signal.signal(signal.SIGINT, old_handler)
+        if grads is not None:
+            grads.remove()
 
     # the final policy as a W&B artifact on the same run
     finals = sorted(log_dir.glob("deploy_*.bin"), key=lambda p: int(p.stem.split("_")[1]))

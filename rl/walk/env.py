@@ -13,6 +13,12 @@ randomised (the pH plant's own parameters are used): masses, centres of mass, gr
 
 Step order (mjlab's, as RL_Core): action -> physics -> fall check -> rewards -> resets -> commands -> observation.
 A push is drawn before the physics of the step it acts in.
+
+For training (rl/walk/train.py): a robot whose plant state turns non-finite is reset (not counted as a fall) and
+counted in Health/nonfinite_robots; above cfg.nonfinite_stop of the robots in one step the step raises
+NonFiniteState.  Every cfg.energy_every policy steps the energy book is logged (Energy/...): H by part before and
+after the step, the ledger's rates, and the unbooked rest.  curriculum_state() carries command_scale and top_speed
+through checkpoints; keys in pinned_curriculum (set from the command line) are not overwritten on resume.
 """
 
 from __future__ import annotations
@@ -30,6 +36,9 @@ from rl.kick.contract import yaw_of
 
 from . import contract as C
 from .task import REWARDS, WalkParams, WalkTask
+
+H_PARTS = ("kinetic", "gravity", "contact", "stops", "coil", "total")              # K1PHPlant.energy() keys
+LEDGER = ("supplied", "mech_input", "copper", "gearbox", "stops", "contact")     # ph_k1.plant.Ledger fields
 
 try:
     from rsl_rl.env import VecEnv
@@ -66,6 +75,12 @@ class WalkConfig:
     obs_noise: dict = field(default_factory=lambda: {"gyro": 0.2, "gravity": 0.05, "joint_pos": 0.01, "joint_vel": 1.5})
     rewards: dict = field(default_factory=lambda: dict(REWARDS))
     params: WalkParams = field(default_factory=WalkParams)
+    nonfinite_stop: float = 0.01         # share of robots with a non-finite state in one step that stops the run
+    energy_every: int = 0                # log the energy book every N policy steps (0 = never; training: 24)
+
+
+class NonFiniteState(RuntimeError):
+    """Too many robots left the finite numbers in one step: the run stops instead of training on them."""
 
 
 def quiet(cfg: WalkConfig, **changes) -> WalkConfig:
@@ -112,6 +127,8 @@ class WalkEnv(VecEnv):
         self._reset_idx(torch.arange(B, device=self.device))
         self.mem = self.task.update_commands(self.mem, yaw_of(self.plant.q[:, 3:7]), z(), self._rand)
         self.extras = {"log": {}}
+        self.pinned_curriculum: set[str] = set()   # curriculum keys the command line set: a resume keeps them
+        self.policy_steps = 0
 
     # ------------------------------------------------------------------ helpers
     def _rand(self, *shape) -> torch.Tensor:
@@ -198,6 +215,11 @@ class WalkEnv(VecEnv):
         self.before_last_actions, self.last_actions, self.actions = self.last_actions, self.actions, a
         led = self.plant.ledger
         supplied0, copper0 = led.supplied.clone(), led.copper.clone()
+        book = c.energy_every > 0 and self.policy_steps % c.energy_every == 0
+        if book:
+            ledger0 = {k: getattr(led, k).clone() for k in LEDGER}
+            H0 = self.plant.energy()
+        self.policy_steps += 1
         info = self.plant.policy_step(self.contract.decode(a), self.substeps, kp=self.kp, kd=self.kd,
                                       push_dv=self._pushes())
         nu = info.extra["nu"]
@@ -207,6 +229,8 @@ class WalkEnv(VecEnv):
         supplied_w = (led.supplied - supplied0) / c.policy_dt
         copper_w = (led.copper - copper0) / c.policy_dt
         self.episode_length_buf += 1
+        bad = self._nonfinite()
+        energy_log = self._energy_book(ledger0, H0, bad) if book else {}
 
         sig = self.sig = self.task.signals(self.plant.q, nu, self.prev_qd, info.contact_active, info.contact_force)
         terminated = self.task.fallen(sig)
@@ -219,18 +243,22 @@ class WalkEnv(VecEnv):
             reward += v
         self.critic_extra = self.task.critic_extra(sig, self.mem)
 
-        timeout = (self.episode_length_buf >= self.max_episode_length) & ~terminated
-        dones = terminated | timeout
+        terminated = terminated & ~bad
+        timeout = (self.episode_length_buf >= self.max_episode_length) & ~terminated & ~bad
+        dones = terminated | timeout | bad
         track = sig.heading_vel if c.params.heading_frame else sig.base_lin_vel
         target = self.mem["target"]
+        ok = ~bad
         log = {
-            "Metrics/speed_error_mps": torch.linalg.vector_norm(target[:, :2] - track[:, :2], dim=1).mean(),
-            "Metrics/yaw_rate_error": (target[:, 2] - sig.base_ang_vel[:, 2]).abs().mean(),
-            "Metrics/reference_speed_mps": torch.linalg.vector_norm(target[:, :2], dim=1).mean(),
-            "Metrics/supplied_W": supplied_w.mean(),
-            "Metrics/copper_W": copper_w.mean(),
-            "Metrics/feet_in_air": (~sig.contact).to(self.dtype).sum(-1).mean(),
-            "Metrics/trunk_height_m": self.plant.q[:, 2].mean(),
+            "Metrics/speed_error_mps": torch.linalg.vector_norm(target[:, :2] - track[:, :2], dim=1)[ok].mean(),
+            "Metrics/yaw_rate_error": (target[:, 2] - sig.base_ang_vel[:, 2]).abs()[ok].mean(),
+            "Metrics/reference_speed_mps": torch.linalg.vector_norm(target[:, :2], dim=1)[ok].mean(),
+            "Metrics/supplied_W": supplied_w[ok].mean(),
+            "Metrics/copper_W": copper_w[ok].mean(),
+            "Metrics/feet_in_air": (~sig.contact).to(self.dtype).sum(-1)[ok].mean(),
+            "Metrics/trunk_height_m": self.plant.q[:, 2][ok].mean(),
+            "Health/nonfinite_robots": bad.sum().to(self.dtype),
+            **energy_log,
         }
         ids = dones.nonzero(as_tuple=False).squeeze(-1)
         if ids.numel() > 0:
@@ -238,6 +266,7 @@ class WalkEnv(VecEnv):
                 log[f"Episode_Reward/{k}"] = v[ids].mean() / c.episode_s
             log["Episode_Termination/fell"] = terminated[ids].to(self.dtype).mean()
             log["Episode_Termination/timeout"] = timeout[ids].to(self.dtype).mean()
+            log["Episode_Termination/nonfinite"] = bad[ids].to(self.dtype).mean()
             log["Episode/length_s"] = self.episode_length_buf[ids].to(self.dtype).mean() * c.policy_dt
             self._reset_idx(ids)
         dt = torch.full((self.num_envs,), c.policy_dt, dtype=self.dtype, device=self.device)
@@ -247,6 +276,50 @@ class WalkEnv(VecEnv):
         self.extras = {"time_outs": timeout, "log": log, "terms": terms, "terminated": terminated,
                        "supplied_W": supplied_w}
         return self.get_observations(), reward, dones, self.extras
+
+    # ------------------------------------------------------- training guards
+    def _nonfinite(self) -> torch.Tensor:
+        """(B,) robots whose plant state or measured speeds are not finite; their numbers are zeroed (they are reset
+        at the end of this step).  Raises NonFiniteState above cfg.nonfinite_stop of the robots."""
+        pl = self.plant
+        bad = ~(torch.isfinite(pl.q).all(-1) & torch.isfinite(pl.p).all(-1) & torch.isfinite(pl.lam).all(-1)
+                & torch.isfinite(self.qd).all(-1) & torch.isfinite(self.gyro).all(-1))
+        n = int(bad.sum())
+        if n == 0:
+            return bad
+        if n > self.cfg.nonfinite_stop * self.num_envs:
+            raise NonFiniteState(f"{n} of {self.num_envs} robots non-finite at policy step {self.policy_steps} "
+                                 f"(limit {self.cfg.nonfinite_stop:.1%})")
+        self.qd[bad], self.gyro[bad] = 0.0, 0.0
+        return bad
+
+    def _energy_book(self, ledger0: dict, H0: dict, bad: torch.Tensor) -> dict:
+        """One policy step's energy book, means over the finite robots: H by part [J] after the step, the ledger's
+        rates [W], and the unbooked rest [W] = (change of H - supplied - mechanical input + losses) / dt."""
+        c, led, ok = self.cfg, self.plant.ledger, ~bad
+        H1 = self.plant.energy()
+        out = {f"Energy/H_{k}_J": H1[k][ok].mean() for k in H_PARTS}
+        rate = {k: (getattr(led, k) - ledger0[k]) / c.policy_dt for k in LEDGER}
+        for k in LEDGER:
+            out[f"Energy/{k}_W"] = rate[k][ok].mean()
+        dH = (H1["total"] - H0["total"]) / c.policy_dt
+        loss = rate["copper"] + rate["gearbox"] + rate["stops"] + rate["contact"]
+        out["Energy/unbooked_W"] = (dH - rate["supplied"] - rate["mech_input"] + loss)[ok].mean()
+        return out
+
+    # ----------------------------------------------------------- curriculum
+    def curriculum_state(self) -> dict:
+        """What a resumed run needs to continue the stage (saved inside every checkpoint by rl/common/harness.py)."""
+        return {"command_scale": float(self.task.command_scale), "top_speed": float(self.task.top_speed)}
+
+    def load_curriculum_state(self, state: dict) -> None:
+        """Restore the stage of a checkpoint, except the keys the command line set (pinned_curriculum)."""
+        for key in ("command_scale", "top_speed"):
+            if key in state and key not in self.pinned_curriculum:
+                setattr(self.task, key, float(state[key]))
+        self.cfg.command_scale, self.cfg.top_speed = self.task.command_scale, self.task.top_speed
+        print(f"[walk] curriculum: command_scale {self.task.command_scale:g}, top_speed {self.task.top_speed:g} "
+              f"(pinned: {sorted(self.pinned_curriculum) or 'none'})", flush=True)
 
     # ------------------------------------------------------------ snapshots
     STATE = ("actions", "last_actions", "before_last_actions", "qd", "prev_qd", "gyro", "kp", "kd", "encoder_bias",
@@ -277,6 +350,7 @@ class WalkEnv(VecEnv):
 
     def config_dict(self) -> dict:
         d = asdict(self.cfg)
+        d["mirror"] = "rl.walk.mirror:mirror (the team's k1_sprint map)"
         d["contract"] = {"agent": "walk_clock" if self.cfg.gait_clock else "sprint", "gains": C.GAINS,
                          "obs_dim": C.OBS_DIM + (2 if self.cfg.gait_clock else 0), "tilt_abort": C.TILT_ABORT}
         return d

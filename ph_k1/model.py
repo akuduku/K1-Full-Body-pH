@@ -148,7 +148,7 @@ class K1Model:
     effort: torch.Tensor  # (22,) servo.EFFORT: the torque ceiling of k1_skill_cfg (the plant's)
     support: torch.Tensor  # (nb,28) 1 if dof d moves body b
     subtree: torch.Tensor  # (22,nb) 1 if body b is at/after hinge k
-    contact_body: torch.Tensor  # (nc,) body index of every sole point
+    contact_body: torch.Tensor  # (nc,) body index of every contact point (soles + body box corners)
     contact_local: torch.Tensor  # (nc,3) contact points in their body frame
     contact_is_sole: torch.Tensor  # (nc,) True for the 8 foot-sole points
     total_mass: float

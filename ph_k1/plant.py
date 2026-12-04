@@ -3,7 +3,8 @@ r"""THE WHOLE K1 AS ONE PORT-HAMILTONIAN SYSTEM.  No mj_step.
     state   x = (q, p, xi, lambda)
               q      (29)  trunk position, trunk quaternion, 22 hinge angles
               p      (28)  p = M(q) nu   generalised momentum
-              xi   (8,2)   tangential bristles of the 8 sole points
+              xi  (nc,2)   tangential bristles of all ground-contact points: 8 sole points, and with
+                           load_k1(body_contacts=True) (the default) 8 box corners of each other body (nc = 128)
               lambda (22)  coil fluxes, lambda = L i
 
     H(x) = 1/2 p^T M(q)^-1 p + V_grav(q) + V_contact(q, xi) + V_limits(theta)

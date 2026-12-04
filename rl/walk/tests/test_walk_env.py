@@ -369,3 +369,68 @@ def test_the_evaluation_reports_every_fixed_command():
     assert out["EvalCommand/stand/speed_error"] < 0.1 and out["EvalCommand/fwd0.5/speed_error"] < 0.15
     assert out["Eval/speed_error"] == pytest.approx((out["EvalCommand/stand/speed_error"]
                                                      + out["EvalCommand/fwd0.5/speed_error"]) / 2)
+
+
+# ------------------------------------------------------------------ training guards (rl/walk/train.py, step 20)
+def test_a_nonfinite_robot_is_reset_and_counted_not_a_fall():
+    env = walk_env(fixed_command=(0.0, 0.0, 0.0), nonfinite_stop=0.5)          # 1 of 4 robots stays below the stop
+    zero = torch.zeros(env.num_envs, 22)
+    for _ in range(5):
+        env.step(zero)
+    q = env.plant.q.clone()
+    q[1, 9] = float("nan")                                                         # robot 1 breaks
+    env.plant.q = q
+    obs, reward, dones, extras = env.step(zero)
+    assert bool(dones[1]) and not bool(extras["terminated"][1]) and not bool(dones[[0, 2, 3]].any())
+    assert float(extras["log"]["Health/nonfinite_robots"]) == 1.0
+    assert bool(torch.isfinite(env.plant.q).all()) and bool(torch.isfinite(obs["policy"]).all())
+    assert bool(torch.isfinite(reward).all()) and int(env.episode_length_buf[1]) == 0
+
+
+def test_too_many_nonfinite_robots_stop_the_run():
+    from rl.walk.env import NonFiniteState
+
+    env = walk_env(robots=4, nonfinite_stop=0.3)                                   # 2 of 4 is above 30 %
+    q = env.plant.q.clone()
+    q[:2, 9] = float("nan")
+    env.plant.q = q
+    with pytest.raises(NonFiniteState):
+        env.step(torch.zeros(4, 22))
+
+
+def test_the_curriculum_survives_a_checkpoint_unless_pinned():
+    env = walk_env(command_scale=0.0)
+    state = env.curriculum_state()
+    assert state == {"command_scale": 0.0, "top_speed": env.task.top_speed}
+    other = walk_env(command_scale=1.0)
+    other.load_curriculum_state(state)
+    assert other.task.command_scale == 0.0                                         # resumed: the stage goes on
+    pinned = walk_env(command_scale=0.5)
+    pinned.pinned_curriculum = {"command_scale"}
+    pinned.load_curriculum_state(state)
+    assert pinned.task.command_scale == 0.5                                        # the command line wins
+
+
+def test_the_energy_book_adds_up():
+    """H's parts add up; smooth motion is booked within 5 %; the plant never creates energy (unbooked <= 0).
+
+    Measured 4 Dec 2026 (4 robots, 40 steps, 0.3 m/s request): no action -0.02 of 15.8 W unbooked, a 1 Hz sine
+    -0.64 of 33.2 W (2 %), random targets every 20 ms -29 of 86 W (34 %): jerky commands lose energy in the 1 ms
+    step without booking it (always a loss, never a gain).  The training logs Energy/unbooked_W to follow this."""
+    import math
+
+    def run(action):
+        env = walk_env(fixed_command=(0.3, 0.0, 0.0), energy_every=1)
+        logs = [env.step(action(t))[3]["log"] for t in range(40)]
+        return logs, env
+
+    logs, env = run(lambda t: 0.3 * math.sin(2 * math.pi * t * 0.02) * torch.ones(4, 22))
+    last = logs[-1]
+    parts = sum(float(last[f"Energy/H_{k}_J"]) for k in ("kinetic", "gravity", "contact", "stops", "coil"))
+    assert abs(parts - float(last["Energy/H_total_J"])) < 1e-3 * abs(float(last["Energy/H_total_J"]))
+    supplied = sum(float(g["Energy/supplied_W"]) for g in logs) / len(logs)
+    unbooked = sum(float(g["Energy/unbooked_W"]) for g in logs) / len(logs)
+    assert supplied > 1.0 and abs(unbooked) < 0.05 * supplied
+    gen = torch.Generator().manual_seed(1)
+    jerky, _ = run(lambda t: 0.3 * torch.randn(4, 22, generator=gen))
+    assert max(float(g["Energy/unbooked_W"]) for g in jerky) <= 1e-2              # a loss, never a gain

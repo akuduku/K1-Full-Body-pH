@@ -1,7 +1,7 @@
 # Walk: one trained policy on two physics engines
 
 Runs a walking policy trained elsewhere on the pH plant and on MuJoCo, with the same observation, firmware path, delay and
-servo table on both. Nothing here trains, so it runs on the laptop.
+servo table on both, and trains a walking policy on the pH plant with PPO (`train.py`, on a GPU).
 
 The policies come from `../k1_sprint/checkpoints/` (`walk_v9`, `soccer-rolling-walk`, `sprint-repro-001`, `lean-B`).
 
@@ -46,6 +46,27 @@ sprint agent (`K1_Deploy` `firmware/src/agents/sprint.cpp`) loads the `.bin` tha
 Eric's `walk_v9` in this environment (16 robots, 10 s per command, quiet), a check of the environment: no falls on
 stand, 0.5 and 1.0 m/s forward, 0.5 m/s back, 0.5 m/s sideways and a turn of 1 rad/s; speed error 0.05 to 0.10 m/s;
 105 W at 0.5 m/s and 182 W at 1.0 m/s.
+
+## Train (PPO on the pH plant, from scratch)
+
+    python rl/walk/train.py --device cpu --num-envs 16 --iterations 3 --no-wandb        # smoke test, laptop
+    python rl/walk/train.py --command-scale 0 --hours 10 --run-name walk-ph-v1          # GPU, stage 1: stand
+    python rl/walk/train.py --resume-wandb walk-ph-v1 --command-scale 0.5 --hours 10    # next session, stage 2
+
+Model-based RL: the network learns only from the pH plant's experience. The environment is `env.py`, the task
+`task.py`; PPO as the team's `k1_skill_ppo_cfg` (512-256-128, entropy 0.01, init std 1.0, 24 steps, 5 epochs x 4
+minibatches, KL 0.01) with the team's left/right mirror augmentation (`mirror.py`, tested against the team's
+functions). `--command-scale` scales the team's command ranges (0 = stand); a resumed run keeps the checkpoint's
+value unless the flag is given again.
+
+W&B project "Akos pH Walk": losses, KL, action std, reward terms, falls, speed error; per-layer gradient norms
+(`Grad/`), GPU peak memory; the energy book every 24 policy steps (`Energy/`: H by part, supplied and loss rates,
+the unbooked rest); non-finite robots (`Health/`, reset, the run stops above 1 %); the six fixed commands of
+`evaluate.py` every 30 min (`Eval/`); a video with the Hamiltonian figure every 30 min; checkpoints every 10 min.
+On Kaggle: `Model Based RL` `TASK=walk kaggle/run.sh`.
+
+The unbooked energy is the 1 ms step's numerical loss: about 0 W standing, 2 % of the supplied power for smooth
+motion, up to a third with jerky targets (a random policy). It is never a gain (`tests/test_walk_env.py`).
 
 ## Files
 
