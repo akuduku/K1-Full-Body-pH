@@ -89,7 +89,9 @@ class WalkEval:
 
     def __init__(self, cfg: WalkConfig, robots: int = 64, device: str = "cpu", seconds: float = 10.0,
                  commands=COMMANDS):
-        self.cfg = replace(cfg, num_envs=robots, device=device, seed=cfg.seed + 7)
+        # v1's evaluation also for v2: start at rest, no curriculum (comparable numbers across runs)
+        self.cfg = replace(cfg, num_envs=robots, device=device, seed=cfg.seed + 7, start_velocity=None,
+                           curriculum=False)
         self.env, self.seconds, self.commands = None, seconds, tuple(commands)
 
     def __call__(self, policy, it: int = 0) -> dict:

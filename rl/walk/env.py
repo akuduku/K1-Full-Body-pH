@@ -8,6 +8,11 @@ differentiable Python plant: Model Based RL mbrl/grad/walk_env.py.
 An episode starts standing in the sprint's home pose with a random heading, soles on the floor, and lasts 20 s or
 until the robot falls (the firmware's tilt abort, a body other than a foot on the ground, the trunk below 0.25 m).
 
+walk-ph-v2 switches (Journal step 21; all off = walk-ph-v1, checked against a recording of commit 11922e4 by
+rl/walk/tests/test_v2_switches.py): start_velocity (the team's start: a trunk velocity at the first step),
+curriculum (command_scale rises while few episodes end in a fall).  The energy term's weight is the training's
+choice (cfg.rewards).
+
 Randomised as in the team's training: start pose, PD gains, encoder bias, transport delay (the servo profile's range,
 datasheet3 5-40 ms), sensor noise, pushes, and ground friction per robot (datasheet3: U[0.3, 2.0], through the
 plant's robot_params).  Not randomised (the pH plant's own parameters are used): masses, centres of mass, ground
@@ -50,6 +55,10 @@ except ImportError:  # the env can be imported without rsl-rl (tests, evaluation
     VecEnv = object
 
 
+# the team's start velocity (RL_Core k1_skill_cfg reset_velocity), its linear part: x, y, z of the trunk, world frame
+TEAM_START_VELOCITY = ((-1.0, 1.0), (-1.0, 1.0), (0.01, 0.3))
+
+
 @dataclass
 class WalkConfig:
     num_envs: int = 4096
@@ -83,6 +92,15 @@ class WalkConfig:
     params: WalkParams = field(default_factory=WalkParams)
     nonfinite_stop: float = 0.01         # share of robots with a non-finite state in one step that stops the run
     energy_every: int = 0                # log the energy book every N policy steps (0 = never; training: 24)
+    # walk-ph-v2 switches (Journal step 21); all off = walk-ph-v1's environment, the same random numbers in order
+    start_velocity: tuple | None = None  # ((lo, hi) of vx, vy, vz) world trunk velocity given at a robot's first step
+                                         # after a reset, through the push path; the team's reset_velocity is
+                                         # ((-1, 1), (-1, 1), (0.01, 0.3)); None = start at rest (v1)
+    curriculum: bool = False             # raise command_scale by curriculum_step when, over the last curriculum_every
+    curriculum_step: float = 0.1         # policy steps, at most curriculum_gate of the ended episodes ended in a fall
+    curriculum_gate: float = 0.2         # (raise only, up to curriculum_max; the team's top-speed curriculum gate
+    curriculum_every: int = 1200         # is 10 % falls).  1200 policy steps = 50 PPO updates of 24 steps
+    curriculum_max: float = 1.0
 
 
 class NonFiniteState(RuntimeError):
@@ -91,11 +109,13 @@ class NonFiniteState(RuntimeError):
 
 def quiet(cfg: WalkConfig, **changes) -> WalkConfig:
     """No pushes, no sensor noise, nominal gains, no encoder bias, 20 ms delay, the plant's own friction, the home
-    pose facing +x."""
+    pose facing +x, at rest, no curriculum."""
     from dataclasses import replace
 
-    return replace(cfg, obs_noise={}, push_dv=0.0, kp_scale=(1.0, 1.0), kd_scale=(1.0, 1.0), encoder_bias=0.0,
-                   delay_ms=(20.0, 20.0), joint_noise=0.0, random_yaw=False, friction=None, **changes)
+    calm = dict(obs_noise={}, push_dv=0.0, kp_scale=(1.0, 1.0), kd_scale=(1.0, 1.0), encoder_bias=0.0,
+                delay_ms=(20.0, 20.0), joint_noise=0.0, random_yaw=False, friction=None, start_velocity=None,
+                curriculum=False)
+    return replace(cfg, **{**calm, **changes})     # a change given here wins over the quiet setting
 
 
 class WalkEnv(VecEnv):
@@ -130,6 +150,9 @@ class WalkEnv(VecEnv):
         self.kp, self.kd, self.encoder_bias = self.base_kp.clone(), self.base_kd.clone(), z(NJ)
         self.critic_extra = z(15)
         self.push_timer = z()
+        self.start_dv = z(3)                 # v2 start_velocity: the shove each robot gets at its next step
+        self.start_pending = torch.zeros(B, dtype=torch.bool, device=self.device)
+        self.curriculum_window = {"steps": 0, "ended": 0, "fell": 0}
         self.episode_length_buf = torch.zeros(B, dtype=torch.long, device=self.device)
         self.episode_sums = {k: z() for k in cfg.rewards}
         self.mem = self.task.new_memory(B, self._rand)
@@ -176,6 +199,9 @@ class WalkEnv(VecEnv):
         self.mem = self.task.reset_memory(self.mem, ids, self._rand)
         if c.fixed_command is not None:
             self.mem = self.task.set_command(self.mem, c.fixed_command)
+        if c.start_velocity is not None:     # v2: the team's start velocity, given at the robot's first step
+            self.start_dv[ids] = torch.stack([self._uniform(lo, hi, n) for lo, hi in c.start_velocity], -1)
+            self.start_pending[ids] = True
         # what the critic sees of a robot that just started: standing still, both feet down, no force yet
         q = self.plant.q[ids]
         zero = torch.zeros(n, self.model.ncontact, dtype=self.dtype, device=self.device)
@@ -197,6 +223,19 @@ class WalkEnv(VecEnv):
         dv = torch.zeros(self.num_envs, 3, dtype=self.dtype, device=self.device)
         dv[ids, :2] = self._uniform(-c.push_dv, c.push_dv, n, 2)
         self.push_timer[ids] = self._uniform(*c.push_interval_s, n)
+        return dv
+
+    def _shoves(self):
+        """This step's trunk velocity changes: the timed pushes plus (v2) the start velocity of robots that were
+        just reset.  None when nothing acts."""
+        dv = self._pushes()
+        if self.cfg.start_velocity is None or not bool(self.start_pending.any()):
+            return dv
+        if dv is None:
+            dv = torch.zeros(self.num_envs, 3, dtype=self.dtype, device=self.device)
+        p = self.start_pending
+        dv[p] = dv[p] + self.start_dv[p]
+        self.start_pending = torch.zeros_like(p)
         return dv
 
     # --------------------------------------------------------- observations
@@ -232,7 +271,7 @@ class WalkEnv(VecEnv):
             H0 = self.plant.energy()
         self.policy_steps += 1
         info = self.plant.policy_step(self.contract.decode(a), self.substeps, kp=self.kp, kd=self.kd,
-                                      push_dv=self._pushes())
+                                      push_dv=self._shoves())
         nu = info.extra["nu"]
         self.prev_qd = self.qd
         self.qd, self.gyro = nu[:, 6:].clone(), info.extra["gyro"].clone()
@@ -269,17 +308,35 @@ class WalkEnv(VecEnv):
             "Metrics/feet_in_air": (~sig.contact).to(self.dtype).sum(-1)[ok].mean(),
             "Metrics/trunk_height_m": self.plant.q[:, 2][ok].mean(),
             "Health/nonfinite_robots": bad.sum().to(self.dtype),
+            "Curriculum/command_scale": float(self.task.command_scale),
             **energy_log,
+            **self._gait_log(sig, target, track, supplied_w, ok),
         }
         ids = dones.nonzero(as_tuple=False).squeeze(-1)
         if ids.numel() > 0:
+            lived = self.episode_length_buf[ids].to(self.dtype) * c.policy_dt
+            total = torch.zeros_like(lived)
             for k, v in self.episode_sums.items():
                 log[f"Episode_Reward/{k}"] = v[ids].mean() / c.episode_s
+                log[f"EpisodeRate/{k}"] = (v[ids] / lived).mean()       # per second the robot lived
+                total = total + v[ids]
+            log["EpisodeRate/total"] = (total / lived).mean()
             log["Episode_Termination/fell"] = terminated[ids].to(self.dtype).mean()
             log["Episode_Termination/timeout"] = timeout[ids].to(self.dtype).mean()
             log["Episode_Termination/nonfinite"] = bad[ids].to(self.dtype).mean()
+            # which part of the stop rule (task.fallen) ended it; one episode can count in two
+            fell = terminated[ids]
+            parts = {"tilt": (sig.roll_pitch[ids].abs() > C.TILT_ABORT).any(-1), "ground": sig.ground[ids],
+                     "low_trunk": sig.base_pos[ids, 2] < C.FALL_HEIGHT}
+            for name, hit in parts.items():
+                log[f"Episode_Termination/{name}"] = (fell & hit).to(self.dtype).mean()
             log["Episode/length_s"] = self.episode_length_buf[ids].to(self.dtype).mean() * c.policy_dt
+            if c.curriculum:
+                self.curriculum_window["ended"] += int(ids.numel())
+                self.curriculum_window["fell"] += int(fell.sum())
             self._reset_idx(ids)
+        if c.curriculum:
+            log.update(self._curriculum_step())
         dt = torch.full((self.num_envs,), c.policy_dt, dtype=self.dtype, device=self.device)
         dt[ids] = 0.0
         if c.fixed_command is None:
@@ -318,6 +375,45 @@ class WalkEnv(VecEnv):
         out["Energy/unbooked_W"] = (dH - rate["supplied"] - rate["mech_input"] + loss)[ok].mean()
         return out
 
+    def _gait_log(self, sig, target, track, supplied_w, ok) -> dict:
+        """Does the robot move along its command, and what does a step cost: the speed along the commanded direction
+        (robots asked for more than 0.1 m/s), how often exactly one foot is down, and the battery power in single
+        and double support.  A group without robots in this step is left out (no NaN in the means)."""
+        out = {}
+        want = torch.linalg.vector_norm(target[:, :2], dim=1)
+        moving = ok & (want > 0.1)
+        if bool(moving.any()):
+            along = (track[moving, :2] * target[moving, :2]).sum(1) / want[moving]
+            out["Metrics/speed_along_mps"] = along.mean()
+            out["Metrics/speed_along_ratio"] = (along / want[moving]).mean()
+        down = sig.contact.sum(-1)
+        single, double = ok & (down == 1), ok & (down == 2)
+        out["Metrics/single_support_share"] = single[ok].to(self.dtype).mean() if bool(ok.any()) else 0.0
+        if bool(single.any()):
+            out["Metrics/supplied_W_single"] = supplied_w[single].mean()
+        if bool(double.any()):
+            out["Metrics/supplied_W_double"] = supplied_w[double].mean()
+        return out
+
+    def _curriculum_step(self) -> dict:
+        """v2's command curriculum, once every curriculum_every policy steps: raise command_scale by curriculum_step
+        (up to curriculum_max) if at most curriculum_gate of the episodes that ended in the window ended in a fall.
+        A window in which no episode ended counts as passed (every robot lived through it)."""
+        c, w = self.cfg, self.curriculum_window
+        w["steps"] += 1
+        if w["steps"] < c.curriculum_every:
+            return {}
+        share = w["fell"] / w["ended"] if w["ended"] else 0.0
+        old = float(self.task.command_scale)
+        if share <= c.curriculum_gate and old < c.curriculum_max:
+            new = min(c.curriculum_max, round(old + c.curriculum_step, 6))
+            self.task.command_scale = new
+            self.cfg.command_scale = new
+            print(f"[walk] curriculum: falls {share:.1%} of {w['ended']} episodes <= {c.curriculum_gate:.0%}: "
+                  f"command scale {old:g} -> {new:g}", flush=True)
+        self.curriculum_window = {"steps": 0, "ended": 0, "fell": 0}
+        return {"Curriculum/fall_share": share}
+
     # ----------------------------------------------------------- curriculum
     def curriculum_state(self) -> dict:
         """What a resumed run needs to continue the stage (saved inside every checkpoint by rl/common/harness.py)."""
@@ -334,7 +430,7 @@ class WalkEnv(VecEnv):
 
     # ------------------------------------------------------------ snapshots
     STATE = ("actions", "last_actions", "before_last_actions", "qd", "prev_qd", "gyro", "kp", "kd", "encoder_bias",
-             "critic_extra", "push_timer", "episode_length_buf")
+             "critic_extra", "push_timer", "episode_length_buf", "start_dv", "start_pending")
 
     def snapshot(self, rows: torch.Tensor | None = None) -> dict:
         """A copy of the robots' state (plant, command path, this env's buffers, the task's memory)."""

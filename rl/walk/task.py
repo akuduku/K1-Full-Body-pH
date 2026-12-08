@@ -29,6 +29,10 @@ Different from Eric's environment, and why:
   * the foot height is the lowest point of his 5 x 3 sole grid, the foot contact comes from the plant's 4 sole
     points per foot; the hand tips are 0.203 m along the hand link (his body left_hand_end_ball).
   * his top-speed curriculum gate is not here: `top_speed` and `command_scale` are set by the training.
+  * the episode ends at the firmware's tilt abort (|roll| or |pitch| above 0.6 rad = 34 deg, at once), on a body
+    other than a foot on the ground, or with the trunk below 0.25 m; his: ground contact, or a tilt above 63 deg
+    with probability 0.02 per step (k1_skill_cfg termination_tilt_deg).  Checked 7 Dec 2026: with walk_v9 on
+    the training's commands both rules give the same falls (44.5 vs 43.8 %).
 
 Added for a gradient learner, off unless asked for (STAND_INS): `air_time_smooth`, a smooth stand-in for his
 `air_time`.  `air_time` counts feet in the air (yes/no), so its derivative is zero and a learner that follows
