@@ -13,7 +13,7 @@ TORCH=$($PY -c "import torch; print(torch.__version__)")
 echo "[setup] torch $TORCH, CUDA available: $($PY -c 'import torch; print(torch.cuda.is_available())'), $(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null || echo 'no nvidia-smi')"
 CONSTRAINTS=$(mktemp)
 echo "torch==$TORCH" > "$CONSTRAINTS"
-$PY -m pip install -q -c "$CONSTRAINTS" "rsl-rl-lib==5.5.2" tensordict mujoco wandb imageio imageio-ffmpeg tensorboard pytest
+$PY -m pip install -q -c "$CONSTRAINTS" "rsl-rl-lib==5.5.2" tensordict mujoco==4.1.0 wandb imageio imageio-ffmpeg tensorboard pytest
 echo "[setup] packages: $($PY -c 'import rsl_rl, tensordict, mujoco; print("tensordict", tensordict.__version__, "mujoco", mujoco.__version__)')"
 BUILD_LOG=$(mktemp)
 start=$(date +%s)

@@ -133,7 +133,7 @@ def main():
         f"{torch.cuda.get_device_name(0) if torch.cuda.is_available() else '-'}")
     constraints = WORK / "constraints.txt"
     constraints.write_text(f"torch=={torch.__version__}\n")
-    run([py, "-m", "pip", "install", "-q", "-c", constraints, "rsl-rl-lib==5.5.2", "tensordict", "mujoco", "wandb",
+    run([py, "-m", "pip", "install", "-q", "-c", constraints, "rsl-rl-lib==5.5.2", "tensordict", "mujoco==4.1.0", "wandb",
          "imageio", "imageio-ffmpeg", "tensorboard", "pytest"], "install.log")
     run(["bash", "-c", "apt-get install -y -qq libegl1 libgl1 libglvnd0 > /dev/null 2>&1 || true"], "install.log",
         check=False)

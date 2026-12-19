@@ -248,7 +248,7 @@ def main():
     print(network_report(), flush=True)
     cloned = clone_source()
     py = sys.executable
-    installed = cloned and sh([py, "-m", "pip", "install", "-q", "mujoco", "imageio", "imageio-ffmpeg", "pytest",
+    installed = cloned and sh([py, "-m", "pip", "install", "-q", "mujoco==4.1.0", "imageio", "imageio-ffmpeg", "pytest",
                                "wandb"], "install", check=False) == 0
     if not (gpu and cloned and installed):
         # Kaggle silently gives a CPU-only, offline session when the account may not use GPU/internet
@@ -305,7 +305,7 @@ def main():
         uv = [py, "-m", "uv"]
         if sh([py, "-m", "pip", "install", "-q", "uv"], "mjx_install", check=False) == 0 and \
                 sh(uv + ["venv", MJX_VENV, "--python", "3.12"], "mjx_install", check=False) == 0 and \
-                sh(uv + ["pip", "install", "--python", MJX_VENV / "bin" / "python", "mujoco", "mujoco-mjx",
+                sh(uv + ["pip", "install", "--python", MJX_VENV / "bin" / "python", "mujoco==4.1.0", "mujoco-mjx==4.1.0",
                          "jax[cuda12]"], "mjx_install", check=False) == 0:
             sh([MJX_VENV / "bin" / "python", SRC / "benchmarks" / "benchmark_mjx.py",
                 "--xml", SRC / "assets" / "K1" / "K1_22dof_mjx_prims.xml",
